@@ -32,6 +32,7 @@ def format_verify(result: dict, output_dir: Path) -> list[str]:
         ]
         for run in result["runs"]:
             lines.append(f"seed {run['seed']}  {run['verdict'].upper()}  {run['lifecycle']}  {_journeys(run)}")
+        lines += format_tally(result)[1:]
         lines.append(f"summary: {Path(output_dir).resolve() / result['result']}")
         return lines
     lines = [f"verdict: {result['verdict'].upper()}  lifecycle: {result['lifecycle']}  {_journeys(result)}"]
@@ -44,6 +45,14 @@ def format_verify(result: dict, output_dir: Path) -> list[str]:
     lines += [f"- {limitation}" for limitation in result.get("limitations", [])]
     if "run_id" in result and "report" in result:
         lines.append(f"report: {Path(output_dir).resolve() / result['run_id'] / result['report']}")
+    return lines
+
+
+def format_tally(result: dict) -> list[str]:
+    lines = [f"verdict: {result['verdict'].upper()}  runs: {result['runs']}"]
+    for name, entry in result.get("assertions", {}).items():
+        lines.append(f"{name}  pass {entry['pass']}  fail {entry['fail']}  unknown {entry['unknown']}")
+        lines += [f"  failed: seed {run.get('seed', '?')}  {run.get('run_id', '?')}" for run in entry["failed_runs"]]
     return lines
 
 

@@ -12,6 +12,7 @@ from litetraffic.artifacts import MANIFEST, artifact_files
 from litetraffic.capture import Capture
 from litetraffic.auth import AuthError, mint_tokens, redact, redact_value, secret_values
 from litetraffic.engine import SUPPORTED_K6_VERSION, RunnerError, _engine, _target, k6_command  # noqa: F401 (re-exported)
+from litetraffic.faultplan import FAULT_PLAN, load_fault_plan
 from litetraffic.evidence import _read_events, _read_metrics, budget_overruns, evaluate_assertions, overlap_shortfalls, target_unreachable
 from litetraffic.funnel import journey_funnels, stage_assertion_results, unfinished_journeys
 from litetraffic.fixture import cleanup_fixture, create_fixture, fixture_json, fixture_pool, run_fixture_command
@@ -87,12 +88,13 @@ def verify(
     k6_path: str | None = None,
     seed: int = 0,
     capture: list[str] | None = None,
+    fault_plan: Path | None = None,
 ) -> dict:
     owed: dict = {}  # fixture teardown/cleanup not yet run; runs even when the run raises
     state: dict = {}  # filled once the run directory exists, so a stray Ctrl-C can still finalize it
     try:
         try:
-            return _verify(target, scenario, output_dir, k6_path, seed, owed, state, capture)
+            return _verify(target, scenario, output_dir, k6_path, seed, owed, state, capture, fault_plan)
         finally:
             for release in list(owed.values()):
                 release()
@@ -137,11 +139,13 @@ def _finalize_cancelled(state: dict) -> dict:
 
 
 def _verify(
-    target: str, scenario: Path, output_dir: Path, k6_path: str | None, seed: int, owed: dict, state: dict, capture: list[str] | None
+    target: str, scenario: Path, output_dir: Path, k6_path: str | None, seed: int, owed: dict, state: dict, capture: list[str] | None, fault_plan: Path | None = None
 ) -> dict:
     target = _target(target)
     bundle = load_scenario(Path(scenario))
     executable, engine_version = _engine(k6_path)
+    # Validated before the run directory exists: a bad plan leaves nothing behind.
+    plan, plan_digest = load_fault_plan(fault_plan, seed) if fault_plan else (None, None)
     resolved_schedule = bundle.manifest.schedule.resolve(seed)
     run_id = f"run_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     run_dir = Path(output_dir).resolve() / run_id
@@ -176,6 +180,10 @@ def _verify(
         ),
         "report": "report.html",
     }
+    if plan is not None:
+        # Recorded, never applied: whatever sits in front of the target injects the faults.
+        run["fault_plan_sha256"] = base["fault_plan_sha256"] = plan_digest
+        _write_json(run_dir / FAULT_PLAN, plan)
     state.update(run_dir=run_dir, run=run, result=base)
     _write_json(run_dir / "run.json", run)
     _write_json(run_dir / "scenario.lock.json", {"manifest": bundle.manifest_data, "engine": engine_version, "files": bundle.files})

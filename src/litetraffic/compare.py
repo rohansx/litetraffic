@@ -157,7 +157,7 @@ def compare_runs(
 
     baseline_run, baseline = _load_run(baseline_path)
     candidate_run, candidate = _load_run(candidate_path)
-    compatibility_fields = ("scenario_sha256", "seed", "engine", "resolved_schedule")
+    compatibility_fields = ("scenario_sha256", "seed", "engine", "resolved_schedule", "fault_plan_sha256")
     incompatibilities = [
         field for field in compatibility_fields if baseline_run.get(field) != candidate_run.get(field)
     ]

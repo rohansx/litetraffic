@@ -47,7 +47,7 @@ litetraffic verify (SCENARIO | --scenario SCENARIO)
   [--output-dir PATH] [--k6-path PATH]
   [--seed INTEGER] [--repeat COUNT [--same-seed]]
   [--require-approval] [--approved-digest SHA]
-  [--capture docker:NAME[,NAME...]] [--json]
+  [--capture docker:NAME[,NAME...]] [--fault-plan FILE] [--json]
 ```
 
 Exactly one target form is required. URL targets must use HTTP/HTTPS, must not contain URL credentials, and must not be a link-local or cloud-metadata address (for example `169.254.169.254`, `fe80::/10`, or `metadata.google.internal`); such targets exit `3`. Loopback targets such as `localhost` and `127.0.0.1` are allowed. Hostnames are not resolved, so this check covers literal addresses and known metadata names only. k6 runs with `--max-redirects 0`. E2B coordinates must include both sandbox ID and a port from 1 through 65535. Prefer an origin URL; the controller appends declared fixture/observation paths to it.
@@ -62,7 +62,10 @@ Exactly one target form is required. URL targets must use HTTP/HTTPS, must not c
 | `--require-approval` | Off | Exit `3` before running unless `.litetraffic/approvals.json` (in the working directory) has a record with the scenario's current digest and the target's origin |
 | `--approved-digest` | None | Exit `3` before running unless SHA equals the scenario's current digest; when it matches, the approvals file is not consulted (for CI) |
 | `--capture` | Off | `docker:NAME[,NAME...]`: record these local containers' logs and resource use during the run (see below). Each name must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`; anything else exits `3`. With `--repeat`, each run captures its own window |
+| `--fault-plan` | None | JSON file naming the faults this run executes under (see below). Recorded, never applied. An invalid plan, or one whose `seed` differs from `--seed`, exits `3` before a run directory is created. With `--repeat` it needs `--same-seed` |
 | `--json` | Off | Emit one JSON object to stdout |
+
+A fault plan is `{"schema_version": 1, "seed": N, "faults": [...]}`, where each fault is `{"kind", "target", "params"}`: `kind` is one of `retry`, `duplicate_delivery`, `same_instant`, `reorder`, `delay` or `restart`, `target` is a non-empty name for what it applies to, and `params` is an optional object recorded as written. Unknown keys are refused. LiteTraffic does not inject faults: whatever sits between the traffic and the target, such as a fault proxy, applies the plan. The run keeps the validated plan as `fault_plan.json` and its digest as `fault_plan_sha256` in `run.json` and `result.json`, so a failure names the faults it happened under.
 
 With `--capture`, capture starts right before k6 and stops after the final observations. For each container that `docker inspect` finds, `docker logs`, followed with timestamps from the capture start, is written to `server/NAME.log` (capped at 5 MiB; the rest is still read and counted, and the container is marked `truncated`), and a one-shot `docker stats` sample of every container is taken every 2 seconds into `server/stats.jsonl`. The summary goes to `server.json` ([results](results.md#server-capture)). Capture never changes the verdict: a missing `docker`, an unknown container, or a daemon permission error is listed in `server.json` `problems` and as one `Server capture incomplete: ...` limitation, added after the verdict is decided. Server files are scrubbed of the run's secrets and do not count toward `max_artifact_bytes`. Every docker child process is stopped (SIGTERM, then SIGKILL after 3 seconds) however the run ends.
 
@@ -103,7 +106,19 @@ litetraffic diff BASELINE CANDIDATE [--runs-dir DIR]
   [--max-p95-regression-percent NUMBER] [--json]
 ```
 
-`BASELINE` and `CANDIDATE` are each a run directory or a bare run ID such as `run_20260101T000000Z_ab12cd34`. An argument naming an existing directory is used as-is; otherwise it is looked up as a subdirectory of `--runs-dir` (default `.litetraffic/runs`). An unknown run ID, or one naming a symlink under `--runs-dir`, exits 3. Reads `run.json` and `result.json` from both directories and exits 3 if either is a symlink. Does not contact a target. Compatibility requires equal manifest digest, seed, full engine version string, and resolved schedule. A supplied p95 gate must be finite and non-negative and needs at least 200 duration samples in each run. Without the gate, timing differences are descriptive. See [results](results.md) for correctness and comparison limitations.
+`BASELINE` and `CANDIDATE` are each a run directory or a bare run ID such as `run_20260101T000000Z_ab12cd34`. An argument naming an existing directory is used as-is; otherwise it is looked up as a subdirectory of `--runs-dir` (default `.litetraffic/runs`). An unknown run ID, or one naming a symlink under `--runs-dir`, exits 3. Reads `run.json` and `result.json` from both directories and exits 3 if either is a symlink. Does not contact a target. Compatibility requires equal manifest digest, seed, full engine version string, resolved schedule, and fault plan digest (two runs without a fault plan are equal). A supplied p95 gate must be finite and non-negative and needs at least 200 duration samples in each run. Without the gate, timing differences are descriptive. See [results](results.md) for correctness and comparison limitations.
+
+## `tally`
+
+```text
+litetraffic tally RUN [RUN ...] [--runs-dir DIR] [--json]
+```
+
+Counts, for each assertion, how many of the given runs it passed, failed or could not be judged in. Each `RUN` is a run directory or a run ID under `--runs-dir` (default `.litetraffic/runs`), resolved as for `diff`. All runs must share one scenario digest; runs of different scenarios exit `3`. Does not contact a target.
+
+A seed fixes the traffic schedule, not the timing inside the target, so a race can show on some runs and not others. Run the scenario several times (several seeds, several fault plans, or several copies of the target) and tally the run directories: the answer is a count, not one verdict.
+
+The JSON has `runs`, `scenario_sha256`, `verdict` and `assertions`, an object keyed by assertion ID with `pass`, `fail` and `unknown` counts and `failed_runs`, a list of `{run_id, seed, fault_plan_sha256}` for each run the assertion failed in (`fault_plan_sha256` only when that run recorded a [fault plan](#verify)). A run with no row for an assertion counts as `unknown` for it. The verdict is `fail` if any assertion failed in any run, `pass` if every assertion passed in every run, and `inconclusive` otherwise.
 
 ## `export`
 
@@ -233,6 +248,7 @@ The current commands have different exit mappings. Integrations should inspect t
 | `up` | Activity completed or stopped with Ctrl+C | — | CLI usage error | Configuration/engine preflight error, invalid `--max-slices`, or a slice raised | — |
 | `approve` | Approval recorded | — | CLI usage error | Invalid scenario, target or approvals file | — |
 | `diff` | Comparison `pass` | Comparison `fail` | Inconclusive comparison or CLI usage error | Invalid arguments/artifacts | — |
+| `tally` | Every assertion passed in every run | An assertion failed in a run | An assertion was unknown in a run; also CLI usage error | Unknown run, invalid artifacts, or runs of different scenarios | — |
 | `export` | File written | — | CLI usage error | Unknown run, unreadable `result.json`, or nothing to model | — |
 | `dashboard` | — | — | CLI usage error | Port cannot be bound | Stopped with Ctrl+C |
 | `report issue` | Draft written, issue filed, or a `pass` run | — | CLI usage error | Not a failing run, changed artifacts, unknown run, scenario mismatch, redaction check failed, or a refused or failed submission | — |
@@ -242,7 +258,8 @@ With `--repeat`, `verify` applies the same mapping to the aggregate series verdi
 
 Without `--json`, `verify`, `diff`, and `inspect` print a short text summary meant for people, not parsers:
 
-- `verify`: `verdict: PASS  lifecycle: finished  journeys: 20/20`, then one `ID  STATUS  SAMPLES` line per assertion (followed by `  (REASON)` when an unknown final observation recorded one), an `unexpected HTTP failure rate: X% (FAILED/SAMPLES)` line when the run has `metrics.unexpected_http_failure_rate`, each limitation as a `- ...` line, and `report: PATH` to the run's `report.html`. With `--repeat`, a series line (`verdict: VERDICT  lifecycle: LIFECYCLE  runs: COMPLETED/REQUESTED  consistent: yes|no`), one `seed N  VERDICT  LIFECYCLE  journeys: D/P` line per run, and `summary: PATH` to the series JSON.
+- `verify`: `verdict: PASS  lifecycle: finished  journeys: 20/20`, then one `ID  STATUS  SAMPLES` line per assertion (followed by `  (REASON)` when an unknown final observation recorded one), an `unexpected HTTP failure rate: X% (FAILED/SAMPLES)` line when the run has `metrics.unexpected_http_failure_rate`, each limitation as a `- ...` line, and `report: PATH` to the run's `report.html`. With `--repeat`, a series line (`verdict: VERDICT  lifecycle: LIFECYCLE  runs: COMPLETED/REQUESTED  consistent: yes|no`), one `seed N  VERDICT  LIFECYCLE  journeys: D/P` line per run, the per-assertion lines of `tally`, and `summary: PATH` to the series JSON.
+- `tally`: `verdict: VERDICT  runs: N`, then one `ID  pass P  fail F  unknown U` line per assertion, each followed by a `  failed: seed N  RUN_ID` line per run it failed in.
 - `diff`: `verdict: ...`, each reason as `- ...`, `compatibility: comparable` or `compatibility: incompatible (FIELDS)`, one `regression: ID` line per assertion that passed in the baseline but not the candidate, and `p95: BASELINEms -> CANDIDATEms (+X%)  status: STATUS` (`n/a` when a value is missing), `unexpected HTTP failure rate: B% -> C% (+Npp)` when either run has that metric, then one `p95 OPERATION: BASELINEms -> CANDIDATEms (+X%)` line per operation present in both runs.
 - `inspect`: name, script, `scenario sha256:` (the bundle digest), planned journeys, request/write maxima, one `phase:` line per resolved phase, one `assertion:` line per assertion ID, `fixture setup:`/`fixture teardown:` lines with the space-joined argv of a command fixture, one `fixture input:` line per `inputs` file, one `observation ASSERTION expected:` line per observation with expressions resolved, an `observation ASSERTION origin env:` line per `origin_env`, and an `allowed origins env:` line when `allowed_origins_env` is set.
 

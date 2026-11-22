@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from litetraffic import runner
+from litetraffic.tally import tally
 
 # Series key -> path into each run's metrics.
 DISPERSION_METRICS = {
@@ -53,13 +54,15 @@ def repeat_verify(
     repeats: int = 3,
     same_seed: bool = False,
     capture: list[str] | None = None,
+    fault_plan: Path | None = None,
 ) -> dict:
     if repeats < 2:
         raise runner.RunnerError("repeats must be at least 2")
 
+    extra = {"fault_plan": fault_plan} if fault_plan else {}  # only when set, so the plain call keeps its shape
     runs = []
     for current_seed in [seed] * repeats if same_seed else range(seed, seed + repeats):
-        result = runner.verify(target, scenario, output_dir, k6_path, current_seed, capture)  # module lookup: stubbable
+        result = runner.verify(target, scenario, output_dir, k6_path, current_seed, capture, **extra)  # module lookup: stubbable
         runs.append(result)
         if result["lifecycle"] == "cancelled":
             break
@@ -78,6 +81,7 @@ def repeat_verify(
         "verdict": aggregate_verdict(runs),
         "consistent": len({(run["verdict"], run["lifecycle"]) for run in runs}) == 1,
         "dispersion": dispersion(runs),
+        "assertions": tally(runs),
         "runs": runs,
         "result": result_path,
     }

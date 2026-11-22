@@ -19,11 +19,12 @@ from litetraffic.doctor import run_doctor
 from litetraffic.e2b import resolve_target
 from litetraffic.kits import tenant_isolation
 from litetraffic.inspection import inspect_payload
-from litetraffic.human import format_diff, format_export, format_inspect, format_verify
+from litetraffic.human import format_diff, format_export, format_inspect, format_tally, format_verify
 from litetraffic.runner import RunnerError, verify
 from litetraffic.series import repeat_verify
 from litetraffic.runs import PruneError, prune, resolve
 from litetraffic.scenario import ScenarioError, load_scenario
+from litetraffic.tally import tally_runs
 
 
 def _add_scenario(command: argparse.ArgumentParser) -> None:
@@ -79,6 +80,7 @@ def _parser() -> argparse.ArgumentParser:
     verify_command.add_argument("--require-approval", action="store_true", help="refuse to run an unapproved digest/origin")
     verify_command.add_argument("--approved-digest", metavar="SHA", help="CI approval: must equal the scenario digest")
     verify_command.add_argument("--capture", metavar="docker:NAME[,NAME...]", help="record these containers' logs and resource use")
+    verify_command.add_argument("--fault-plan", type=Path, metavar="FILE", help="record the fault plan this run executes under (not applied by litetraffic)")
     verify_command.add_argument("--json", action="store_true")
 
     up_command = commands.add_parser("up", help="run repeated bounded slices as a background activity (no verdict)")
@@ -102,6 +104,11 @@ def _parser() -> argparse.ArgumentParser:
     diff_command.add_argument("--runs-dir", type=Path, default=Path(".litetraffic/runs"))
     diff_command.add_argument("--max-p95-regression-percent", type=float)
     diff_command.add_argument("--json", action="store_true")
+
+    tally_command = commands.add_parser("tally", help="count pass/fail per assertion across runs of one scenario")
+    tally_command.add_argument("runs", nargs="+", metavar="RUN", help="run directory or run ID")
+    tally_command.add_argument("--runs-dir", type=Path, default=Path(".litetraffic/runs"))
+    tally_command.add_argument("--json", action="store_true")
 
     export = commands.add_parser("export", help="write a run as a design file for another tool")
     export.add_argument("format", choices=["breakscale"])
@@ -246,12 +253,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("repeat must be at least 1")
             if args.same_seed and args.repeat < 2:
                 raise ValueError("--same-seed requires --repeat of at least 2")
+            if args.fault_plan and args.repeat > 1 and not args.same_seed:
+                raise ValueError("--fault-plan with --repeat requires --same-seed: a plan is bound to one seed")
             capture = parse_spec(args.capture) if args.capture is not None else None
+            plan = {"fault_plan": args.fault_plan} if args.fault_plan else {}  # only when set: the plain call keeps its shape
             target = resolve_target(args.target, args.e2b_sandbox_id, args.e2b_port)
             if args.require_approval or args.approved_digest is not None:
                 require_approval(load_scenario(args.scenario).digest, target, args.approved_digest)
             if args.repeat == 1:
-                payload = verify(target, args.scenario, args.output_dir, args.k6_path, args.seed, capture)
+                payload = verify(target, args.scenario, args.output_dir, args.k6_path, args.seed, capture, **plan)
             else:
                 payload = repeat_verify(
                     target,
@@ -262,11 +272,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.repeat,
                     same_seed=args.same_seed,
                     capture=capture,
+                    **plan,
                 )
             _emit(payload, args.json, lambda result: format_verify(result, args.output_dir))
             if payload["lifecycle"] == "cancelled":
                 return 130
             return {"pass": 0, "fail": 1, "inconclusive": 2}.get(payload["verdict"], 3)
+
+        if args.command == "tally":
+            payload = tally_runs([resolve(ref, args.runs_dir) for ref in args.runs])
+            _emit(payload, args.json, format_tally)
+            return {"pass": 0, "fail": 1}.get(payload["verdict"], 2)
 
         if args.command == "export":
             run_dir = resolve(args.run, args.runs_dir)
